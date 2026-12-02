@@ -84,6 +84,23 @@ def api(method, **params):
         return {}
 
 
+_chan_cache = {}
+
+
+def chan():
+    """Числовой ID канала. NyxGram не принимает @юзернейм в sendMessage (CHAT_ID_INVALID),
+    поэтому ID получаем через getChat и запоминаем."""
+    if REVIEWS_CHANNEL in _chan_cache:
+        return _chan_cache[REVIEWS_CHANNEL]
+    if not str(REVIEWS_CHANNEL).startswith("@"):
+        return REVIEWS_CHANNEL
+    r = api("getChat", chat_id=REVIEWS_CHANNEL)
+    if r.get("ok") and r["result"].get("id"):
+        _chan_cache[REVIEWS_CHANNEL] = r["result"]["id"]
+        return r["result"]["id"]
+    return REVIEWS_CHANNEL
+
+
 def rkb(rows):
     return {"keyboard": [[{"text": t} for t in row] for row in rows], "resize_keyboard": True}
 
@@ -190,10 +207,10 @@ def publish_review(review_id, notify=True):
     if up and up != cr:
         post += f" (изменён {fmt(up)})"
     if mid:
-        r = api("editMessageText", chat_id=REVIEWS_CHANNEL, message_id=mid, text=post)
+        r = api("editMessageText", chat_id=chan(), message_id=mid, text=post)
         if r.get("ok") or "not modified" in str(r.get("description", "")):
             return True, None
-    r = api("sendMessage", chat_id=REVIEWS_CHANNEL, text=post)
+    r = api("sendMessage", chat_id=chan(), text=post)
     if r.get("ok"):
         db.execute("UPDATE reviews SET channel_msg_id=? WHERE id=?",
                    (r["result"]["message_id"], review_id))
@@ -233,14 +250,14 @@ def check_channel(chat_id):
     else:
         lines.append(f"getMe: {me.get('description', 'нет ответа от API')}")
     lines.append(f"Канал в настройках: {REVIEWS_CHANNEL}")
-    ch = api("getChat", chat_id=REVIEWS_CHANNEL)
+    ch = api("getChat", chat_id=chan())
     if ch.get("ok"):
         r = ch["result"]
         lines.append(f"✅ Канал найден: {r.get('title')} (id {r.get('id')}, тип {r.get('type')})")
     else:
         lines.append(f"❌ getChat: {ch.get('error_code', '')} {ch.get('description', 'нет ответа')}")
     if bot_id:
-        mem = api("getChatMember", chat_id=REVIEWS_CHANNEL, user_id=bot_id)
+        mem = api("getChatMember", chat_id=chan(), user_id=bot_id)
         if mem.get("ok"):
             m = mem["result"]
             lines.append(f"Права бота в канале: статус {m.get('status')}, "
@@ -248,10 +265,11 @@ def check_channel(chat_id):
         else:
             lines.append(f"❌ getChatMember: {mem.get('error_code', '')} "
                          f"{mem.get('description', 'нет ответа')}")
-    t = api("sendMessage", chat_id=REVIEWS_CHANNEL, text="✅ Проверка связи с ботом")
+    lines.append(f"ID для отправки: {chan()}")
+    t = api("sendMessage", chat_id=chan(), text="✅ Проверка связи с ботом")
     if t.get("ok"):
         lines.append("✅ Тестовое сообщение в канал отправлено")
-        api("deleteMessage", chat_id=REVIEWS_CHANNEL, message_id=t["result"]["message_id"])
+        api("deleteMessage", chat_id=chan(), message_id=t["result"]["message_id"])
     else:
         lines.append(f"❌ sendMessage: {t.get('error_code', '')} {t.get('description', 'нет ответа')}")
     send(chat_id, "🔎 Диагностика канала\n\n" + "\n".join(lines))
@@ -521,7 +539,7 @@ def on_callback(c):
     if d.startswith("del:") and admin:
         row = db.execute("SELECT channel_msg_id FROM reviews WHERE id=?", (int(d[4:]),)).fetchone()
         if row and row[0]:
-            api("deleteMessage", chat_id=REVIEWS_CHANNEL, message_id=row[0])
+            api("deleteMessage", chat_id=chan(), message_id=row[0])
         db.execute("DELETE FROM reviews WHERE id=?", (int(d[4:]),))
         db.commit()
         return api("editMessageText", chat_id=cid, message_id=mid, text="🗑 Отзыв удалён.")
