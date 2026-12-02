@@ -158,8 +158,7 @@ def show_reviews(chat_id, uid):
         "SELECT name,text,stars,created,updated FROM reviews ORDER BY created DESC LIMIT 40"
     ).fetchall()
     head = "⭐ Отзывы наших клиентов:\n\n"
-    foot = (f"\n\n📢 Все отзывы также в канале {REVIEWS_CHANNEL}\n"
-            "ℹ️ Отзыв можно оставить только после выполненной заявки - по одному на каждую.")
+    foot = f"\n\n📢 Все отзывы также в канале {REVIEWS_CHANNEL}"
     if rows:
         body = ""
         for n, t, s_, cr, up in rows:
@@ -172,12 +171,10 @@ def show_reviews(chat_id, uid):
     else:
         text = "Отзывов пока нет." + foot
     kb = [[{"text": "📢 Канал с отзывами", "url": CHANNEL_LINK}]]
-    for rid in free_requests(uid)[:5]:
-        kb.append([{"text": f"✍️ Оставить отзыв (заявка #{rid})", "callback_data": f"write:{rid}"}])
-    for i, rq in db.execute("SELECT id,request_id FROM reviews WHERE user_id=? "
-                            "ORDER BY created DESC LIMIT 5", (uid,)).fetchall():
-        label = f"заявка #{rq}" if rq else f"№{i}"
-        kb.append([{"text": f"✏️ Изменить отзыв ({label})", "callback_data": f"edit:{i}"}])
+    if free_requests(uid):
+        kb.append([{"text": "✍️ Оставить отзыв", "callback_data": "write_review"}])
+    if db.execute("SELECT 1 FROM reviews WHERE user_id=?", (uid,)).fetchone():
+        kb.append([{"text": "✏️ Изменить мой отзыв", "callback_data": "edit_review"}])
     send(chat_id, text, inline=kb)
 
 
@@ -377,7 +374,7 @@ def on_message(m):
         db.commit()
         rid = cur.lastrowid
         set_state(uid)
-        send(chat_id, f"✅ Заявка #{rid} отправлена администраторам на рассмотрение.\n"
+        send(chat_id, "✅ Заявка отправлена администраторам на рассмотрение.\n"
                       "Мы напишем вам, когда она будет обработана.", reply=menu_kb(uid))
         uname = m["from"].get("username")
         for a in ADMINS:
@@ -426,10 +423,17 @@ def on_callback(c):
     if d == "write_review":      # совместимость со старыми сообщениями
         free = free_requests(uid)
         d = f"write:{free[0]}" if free else "none"
-    if d == "edit_review":       # совместимость со старыми сообщениями
-        last = db.execute("SELECT id FROM reviews WHERE user_id=? ORDER BY created DESC LIMIT 1",
-                          (uid,)).fetchone()
-        d = f"edit:{last[0]}" if last else "none"
+    if d == "edit_review":
+        mine = db.execute("SELECT id,stars,created FROM reviews WHERE user_id=? "
+                          "ORDER BY created DESC LIMIT 10", (uid,)).fetchall()
+        if not mine:
+            d = "none"
+        elif len(mine) == 1:
+            d = f"edit:{mine[0][0]}"
+        else:
+            return send(cid, "Какой отзыв изменить?",
+                        inline=[[{"text": f"{'⭐' * st} · {fmt(cr)}",
+                                  "callback_data": f"edit:{i}"}] for i, st, cr in mine])
     if d == "none":
         return send(cid, "Отзыв можно оставить только после выполненной заявки.")
 
@@ -438,7 +442,7 @@ def on_callback(c):
         if rid not in free_requests(uid):
             return send(cid, "По этой заявке отзыв уже оставлен или она ещё не выполнена.")
         set_state(uid, "review_text", {"request_id": rid})
-        return send(cid, f"Напишите текст отзыва по заявке #{rid}:", reply=cancel_kb())
+        return send(cid, "Напишите текст вашего отзыва:", reply=cancel_kb())
 
     if d.startswith("edit:"):
         row = db.execute("SELECT text,stars FROM reviews WHERE id=? AND user_id=?",
@@ -482,6 +486,7 @@ def on_callback(c):
         if not admin:
             return
         act, rid = d.split(":")
+        rid = int(rid)
         row = db.execute("SELECT user_id,channel,status FROM requests WHERE id=?",
                          (int(rid),)).fetchone()
         if not row:
@@ -498,11 +503,11 @@ def on_callback(c):
                 text=f"✅ Заявка #{rid} ({channel}) принята админом {who}.")
             if get_state(user_id)[0] is None:
                 set_state(user_id, "review_text", {"request_id": rid})
-                send(user_id, f"✅ Ваша заявка #{rid} выполнена!\n\n"
+                send(user_id, "✅ Ваша заявка выполнена!\n\n"
                               "Пожалуйста, оставьте отзыв - напишите его текст сообщением:",
                      reply=cancel_kb())
             else:
-                send(user_id, f"✅ Ваша заявка #{rid} выполнена!\n\nОставьте отзыв:",
+                send(user_id, "✅ Ваша заявка выполнена!\n\nОставьте отзыв:",
                      inline=[[{"text": "✍️ Оставить отзыв",
                                "callback_data": f"write:{rid}"}]])
         else:
@@ -510,7 +515,7 @@ def on_callback(c):
             db.commit()
             api("editMessageText", chat_id=cid, message_id=mid,
                 text=f"❌ Заявка #{rid} ({channel}) отклонена админом {who}.")
-            send(user_id, f"❌ Ваша заявка #{rid} была отклонена.", reply=menu_kb(user_id))
+            send(user_id, "❌ Ваша заявка была отклонена.", reply=menu_kb(user_id))
         return
 
     if d.startswith("del:") and admin:
