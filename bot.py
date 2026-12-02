@@ -3,14 +3,16 @@ import json
 import time
 import sqlite3
 import requests
+from datetime import datetime, timezone, timedelta
 
 # ================== НАСТРОЙКИ ==================
 TOKEN = os.getenv("BOT_TOKEN", "1780245329:C22BfCkKnn6XfytVrEIxU0QUjE_0bObg84y")
 API_URL = os.getenv("API_URL", "https://nyxgram.new.tg")
 ADMINS = [1780243633, 1780244725]
-REVIEWS_CHANNEL = "@LoxssyHelp"                        # канал, куда уходят отзывы
+REVIEWS_CHANNEL = os.getenv("REVIEWS_CHANNEL", "@LoxssyHelp")  # @юзернейм или числовой ID канала
 CHANNEL_LINK = "https://nyxgram.new.tg/LoxssyHelp"     # ссылка на канал для кнопки
 DB_FILE = "bot.db"
+TZ_HOURS = 3   # часовой пояс для даты отзывов (3 = Москва)
 # ВАЖНО: бот должен быть администратором канала с правом публикации сообщений
 # ===============================================
 
@@ -25,7 +27,8 @@ A_HIST = "📋 История заявок"
 A_STATS = "📊 Статистика"
 A_REV = "💬 Управление отзывами"
 A_CAST = "📢 Рассылка"
-ADMIN_BTNS = (A_NEW, A_HIST, A_STATS, A_REV, A_CAST)
+A_SYNC = "🔄 Отзывы в канал"
+ADMIN_BTNS = (A_NEW, A_HIST, A_STATS, A_REV, A_CAST, A_SYNC)
 
 db = sqlite3.connect(DB_FILE, check_same_thread=False)
 db.executescript("""
@@ -33,16 +36,43 @@ CREATE TABLE IF NOT EXISTS states(user_id INTEGER PRIMARY KEY, state TEXT, data 
 CREATE TABLE IF NOT EXISTS requests(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT,
     channel TEXT, status TEXT DEFAULT 'new', created INTEGER);
-CREATE TABLE IF NOT EXISTS reviews(
-    user_id INTEGER PRIMARY KEY, name TEXT, text TEXT, stars INTEGER,
-    created INTEGER, updated INTEGER);
 CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, name TEXT, joined INTEGER);
 """)
-try:  # миграция старой базы
-    db.execute("ALTER TABLE reviews ADD COLUMN channel_msg_id INTEGER")
-except sqlite3.OperationalError:
-    pass
+REVIEWS_SQL = """CREATE TABLE IF NOT EXISTS reviews(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, request_id INTEGER UNIQUE,
+    name TEXT, text TEXT, stars INTEGER, created INTEGER, updated INTEGER,
+    channel_msg_id INTEGER)"""
+
+_cols = [r[1] for r in db.execute("PRAGMA table_info(reviews)")]
+if _cols and "request_id" not in _cols:  # миграция со старой версии (1 отзыв на человека)
+    db.execute("ALTER TABLE reviews RENAME TO reviews_old")
+    db.execute(REVIEWS_SQL)
+    _has_msg = "channel_msg_id" in _cols
+    for r in db.execute("SELECT user_id,name,text,stars,created,updated,"
+                        + ("channel_msg_id" if _has_msg else "NULL")
+                        + " FROM reviews_old").fetchall():
+        rid = db.execute(
+            "SELECT id FROM requests WHERE user_id=? AND status='done' AND id NOT IN "
+            "(SELECT request_id FROM reviews WHERE request_id IS NOT NULL) ORDER BY id LIMIT 1",
+            (r[0],)).fetchone()
+        db.execute("INSERT INTO reviews(user_id,request_id,name,text,stars,created,updated,"
+                   "channel_msg_id) VALUES(?,?,?,?,?,?,?,?)",
+                   (r[0], rid[0] if rid else None, r[1], r[2], r[3], r[4], r[5], r[6]))
+else:
+    db.execute(REVIEWS_SQL)
 db.commit()
+
+
+def fmt(ts):
+    tz = timezone(timedelta(hours=TZ_HOURS))
+    return datetime.fromtimestamp(ts, tz).strftime("%d.%m.%Y %H:%M")
+
+
+def free_requests(uid):
+    """Выполненные заявки пользователя, по которым ещё нет отзыва."""
+    return [r[0] for r in db.execute(
+        "SELECT id FROM requests WHERE user_id=? AND status='done' AND id NOT IN "
+        "(SELECT request_id FROM reviews WHERE request_id IS NOT NULL) ORDER BY id", (uid,))]
 
 
 def api(method, **params):
@@ -66,7 +96,7 @@ def menu_kb(uid):
 
 
 def admin_menu_kb():
-    return rkb([[A_NEW, A_HIST], [A_STATS, A_REV], [A_CAST], [B_BACK]])
+    return rkb([[A_NEW, A_HIST], [A_STATS, A_REV], [A_CAST, A_SYNC], [B_BACK]])
 
 
 def cancel_kb():
@@ -125,13 +155,16 @@ def admin_kb(rid):
 # ---------- Отзывы ----------
 def show_reviews(chat_id, uid):
     rows = db.execute(
-        "SELECT name,text,stars FROM reviews ORDER BY updated DESC LIMIT 30").fetchall()
+        "SELECT name,text,stars,created,updated FROM reviews ORDER BY created DESC LIMIT 40"
+    ).fetchall()
     head = "⭐ Отзывы наших клиентов:\n\n"
-    foot = f"\n\n📢 Все отзывы также в канале {REVIEWS_CHANNEL}"
+    foot = (f"\n\n📢 Все отзывы также в канале {REVIEWS_CHANNEL}\n"
+            "ℹ️ Отзыв можно оставить только после выполненной заявки - по одному на каждую.")
     if rows:
         body = ""
-        for n, t, s in rows:
-            item = f"{'⭐' * s}\n{n}: {t}\n\n"
+        for n, t, s_, cr, up in rows:
+            mark = f" (изменён {fmt(up)})" if up and up != cr else ""
+            item = f"{'⭐' * s_}  🕒 {fmt(cr)}{mark}\n{n}: {t}\n\n"
             if len(head) + len(body) + len(item) + len(foot) > 3800:
                 break
             body += item
@@ -139,45 +172,92 @@ def show_reviews(chat_id, uid):
     else:
         text = "Отзывов пока нет." + foot
     kb = [[{"text": "📢 Канал с отзывами", "url": CHANNEL_LINK}]]
-    if db.execute("SELECT 1 FROM reviews WHERE user_id=?", (uid,)).fetchone():
-        kb.append([{"text": "✏️ Изменить мой отзыв", "callback_data": "edit_review"}])
-    elif db.execute("SELECT 1 FROM requests WHERE user_id=? AND status='done'", (uid,)).fetchone():
-        kb.append([{"text": "✍️ Оставить отзыв", "callback_data": "write_review"}])
+    for rid in free_requests(uid)[:5]:
+        kb.append([{"text": f"✍️ Оставить отзыв (заявка #{rid})", "callback_data": f"write:{rid}"}])
+    for i, rq in db.execute("SELECT id,request_id FROM reviews WHERE user_id=? "
+                            "ORDER BY created DESC LIMIT 5", (uid,)).fetchall():
+        label = f"заявка #{rq}" if rq else f"№{i}"
+        kb.append([{"text": f"✏️ Изменить отзыв ({label})", "callback_data": f"edit:{i}"}])
     send(chat_id, text, inline=kb)
 
 
-def save_review(uid, name, text, stars):
-    now = int(time.time())
-    db.execute(
-        """INSERT INTO reviews(user_id,name,text,stars,created,updated) VALUES(?,?,?,?,?,?)
-           ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, text=excluded.text,
-           stars=excluded.stars, updated=excluded.updated""",
-        (uid, name, text, stars, now, now))
-    db.commit()
-
-
-def publish_review(uid):
-    """Публикует отзыв в канал; если уже был опубликован - редактирует пост."""
-    row = db.execute("SELECT name,text,stars,channel_msg_id FROM reviews WHERE user_id=?",
-                     (uid,)).fetchone()
+def publish_review(review_id, notify=True):
+    """Публикует отзыв в канал; если уже был опубликован - редактирует пост.
+    Возвращает (успех, текст ошибки)."""
+    row = db.execute("SELECT name,text,stars,created,updated,channel_msg_id FROM reviews "
+                     "WHERE id=?", (review_id,)).fetchone()
     if not row:
-        return
-    name, text, stars, mid = row
-    post = f"{'⭐' * stars}\n\n{text}\n\n— {name}"
+        return False, "отзыв не найден"
+    name, text, stars, cr, up, mid = row
+    post = f"{'⭐' * stars}\n\n{text}\n\n— {name}\n🕒 {fmt(cr)}"
+    if up and up != cr:
+        post += f" (изменён {fmt(up)})"
     if mid:
         r = api("editMessageText", chat_id=REVIEWS_CHANNEL, message_id=mid, text=post)
         if r.get("ok") or "not modified" in str(r.get("description", "")):
-            return
+            return True, None
     r = api("sendMessage", chat_id=REVIEWS_CHANNEL, text=post)
     if r.get("ok"):
-        db.execute("UPDATE reviews SET channel_msg_id=? WHERE user_id=?",
-                   (r["result"]["message_id"], uid))
+        db.execute("UPDATE reviews SET channel_msg_id=? WHERE id=?",
+                   (r["result"]["message_id"], review_id))
         db.commit()
+        return True, None
+    err = f"{r.get('error_code', '')} {r.get('description', 'нет ответа от API')}".strip()
+    print("Публикация в канал не удалась:", err)
+    if notify:
+        for adm in ADMINS:
+            send(adm, f"⚠️ Не удалось опубликовать отзыв в {REVIEWS_CHANNEL}:\n{err}\n\n"
+                      "Отправьте боту /checkchannel для диагностики.")
+    return False, err
+
+
+def sync_reviews(chat_id):
+    ids = [r[0] for r in db.execute(
+        "SELECT id FROM reviews WHERE channel_msg_id IS NULL ORDER BY created")]
+    if not ids:
+        return send(chat_id, "Все отзывы уже опубликованы в канале.")
+    ok = 0
+    for i in ids:
+        res, err = publish_review(i, notify=False)
+        if not res:
+            return send(chat_id, f"Опубликовано: {ok} из {len(ids)}.\nОшибка: {err}\n"
+                                 "Запустите /checkchannel для диагностики.")
+        ok += 1
+        time.sleep(0.5)
+    send(chat_id, f"✅ Опубликовано отзывов в канале: {ok}")
+
+
+def check_channel(chat_id):
+    lines = []
+    me = api("getMe")
+    bot_id = (me.get("result") or {}).get("id")
+    if me.get("ok"):
+        lines.append(f"Бот: @{me['result'].get('username')} (id {bot_id})")
     else:
-        for a in ADMINS:
-            send(a, f"⚠️ Не удалось опубликовать отзыв в {REVIEWS_CHANNEL}: "
-                    f"{r.get('description', 'нет ответа')}\n"
-                    "Сделайте бота администратором канала с правом публикации.")
+        lines.append(f"getMe: {me.get('description', 'нет ответа от API')}")
+    lines.append(f"Канал в настройках: {REVIEWS_CHANNEL}")
+    ch = api("getChat", chat_id=REVIEWS_CHANNEL)
+    if ch.get("ok"):
+        r = ch["result"]
+        lines.append(f"✅ Канал найден: {r.get('title')} (id {r.get('id')}, тип {r.get('type')})")
+    else:
+        lines.append(f"❌ getChat: {ch.get('error_code', '')} {ch.get('description', 'нет ответа')}")
+    if bot_id:
+        mem = api("getChatMember", chat_id=REVIEWS_CHANNEL, user_id=bot_id)
+        if mem.get("ok"):
+            m = mem["result"]
+            lines.append(f"Права бота в канале: статус {m.get('status')}, "
+                         f"публикация сообщений: {m.get('can_post_messages')}")
+        else:
+            lines.append(f"❌ getChatMember: {mem.get('error_code', '')} "
+                         f"{mem.get('description', 'нет ответа')}")
+    t = api("sendMessage", chat_id=REVIEWS_CHANNEL, text="✅ Проверка связи с ботом")
+    if t.get("ok"):
+        lines.append("✅ Тестовое сообщение в канал отправлено")
+        api("deleteMessage", chat_id=REVIEWS_CHANNEL, message_id=t["result"]["message_id"])
+    else:
+        lines.append(f"❌ sendMessage: {t.get('error_code', '')} {t.get('description', 'нет ответа')}")
+    send(chat_id, "🔎 Диагностика канала\n\n" + "\n".join(lines))
 
 
 # ---------- Админ-панель ----------
@@ -218,12 +298,13 @@ def admin_stats(chat_id):
 
 def admin_reviews(chat_id):
     rows = db.execute(
-        "SELECT user_id,name,text,stars FROM reviews ORDER BY updated DESC LIMIT 10").fetchall()
+        "SELECT id,user_id,name,text,stars,created FROM reviews ORDER BY created DESC LIMIT 10"
+    ).fetchall()
     if not rows:
         return send(chat_id, "Отзывов пока нет.")
-    for u, n, t, s in rows:
-        send(chat_id, f"{'⭐' * s}\n{n} (ID {u})\n{t}",
-             inline=[[{"text": "🗑 Удалить", "callback_data": f"del:{u}"}]])
+    for i, u, n, t, st, cr in rows:
+        send(chat_id, f"{'⭐' * st}  🕒 {fmt(cr)}\n{n} (ID {u})\n{t}",
+             inline=[[{"text": "🗑 Удалить", "callback_data": f"del:{i}"}]])
 
 
 # ---------- Сообщения ----------
@@ -252,6 +333,9 @@ def on_message(m):
     if text.startswith("/pending") and admin:
         return admin_new(chat_id)
 
+    if text.startswith("/checkchannel") and admin:
+        return check_channel(chat_id)
+
     if text in (B_CANCEL, B_BACK):
         set_state(uid)
         return send(chat_id, "Главное меню.", reply=menu_kb(uid))
@@ -274,6 +358,8 @@ def on_message(m):
             return admin_stats(chat_id)
         if text == A_REV:
             return admin_reviews(chat_id)
+        if text == A_SYNC:
+            return sync_reviews(chat_id)
         if text == A_CAST:
             set_state(uid, "broadcast")
             return send(chat_id, "Отправьте текст рассылки (получат все, кто запускал бота):",
@@ -303,7 +389,7 @@ def on_message(m):
     if state == "review_text":
         if not text or len(text) > 800:
             return send(chat_id, "Напишите текст отзыва (до 800 символов).")
-        set_state(uid, "review_stars", {"text": text})
+        set_state(uid, "review_stars", {**data, "text": text})
         return send(chat_id, "Выберите оценку:", inline=stars_row())
 
     if state == "broadcast" and admin:
@@ -337,15 +423,29 @@ def on_callback(c):
     if d == "reviews":
         return show_reviews(cid, uid)
 
-    if d == "write_review":
-        set_state(uid, "review_text", {})
-        return send(cid, "Напишите текст вашего отзыва:", reply=cancel_kb())
+    if d == "write_review":      # совместимость со старыми сообщениями
+        free = free_requests(uid)
+        d = f"write:{free[0]}" if free else "none"
+    if d == "edit_review":       # совместимость со старыми сообщениями
+        last = db.execute("SELECT id FROM reviews WHERE user_id=? ORDER BY created DESC LIMIT 1",
+                          (uid,)).fetchone()
+        d = f"edit:{last[0]}" if last else "none"
+    if d == "none":
+        return send(cid, "Отзыв можно оставить только после выполненной заявки.")
 
-    if d == "edit_review":
-        row = db.execute("SELECT text,stars FROM reviews WHERE user_id=?", (uid,)).fetchone()
+    if d.startswith("write:"):
+        rid = int(d[6:])
+        if rid not in free_requests(uid):
+            return send(cid, "По этой заявке отзыв уже оставлен или она ещё не выполнена.")
+        set_state(uid, "review_text", {"request_id": rid})
+        return send(cid, f"Напишите текст отзыва по заявке #{rid}:", reply=cancel_kb())
+
+    if d.startswith("edit:"):
+        row = db.execute("SELECT text,stars FROM reviews WHERE id=? AND user_id=?",
+                         (int(d[5:]), uid)).fetchone()
         if not row:
             return
-        set_state(uid, "review_text", {})
+        set_state(uid, "review_text", {"edit_id": int(d[5:])})
         return send(cid, f"Ваш текущий отзыв ({row[1]}⭐):\n{row[0]}\n\n"
                          "Напишите новый текст отзыва:", reply=cancel_kb())
 
@@ -354,9 +454,26 @@ def on_callback(c):
         if state != "review_stars":
             return
         stars = int(d.split(":")[1])
-        save_review(uid, full_name(c["from"]), data["text"], stars)
+        now = int(time.time())
+        if "edit_id" in data:
+            rv = data["edit_id"]
+            db.execute("UPDATE reviews SET text=?, stars=?, name=?, updated=? "
+                       "WHERE id=? AND user_id=?",
+                       (data["text"], stars, full_name(c["from"]), now, rv, uid))
+            db.commit()
+        else:
+            rid = data.get("request_id")
+            if rid not in free_requests(uid):
+                set_state(uid)
+                return send(cid, "По этой заявке отзыв уже оставлен.", reply=menu_kb(uid))
+            cur = db.execute(
+                "INSERT INTO reviews(user_id,request_id,name,text,stars,created,updated) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (uid, rid, full_name(c["from"]), data["text"], stars, now, now))
+            db.commit()
+            rv = cur.lastrowid
         set_state(uid)
-        publish_review(uid)
+        publish_review(rv)
         return send(cid, "Спасибо за отзыв! Он добавлен в раздел «Отзывы» и опубликован "
                          f"в канале {REVIEWS_CHANNEL} ⭐\n"
                          "Изменить его можно в разделе «Отзывы».", reply=menu_kb(uid))
@@ -379,10 +496,15 @@ def on_callback(c):
             db.commit()
             api("editMessageText", chat_id=cid, message_id=mid,
                 text=f"✅ Заявка #{rid} ({channel}) принята админом {who}.")
-            set_state(user_id, "review_text", {"request_id": rid})
-            send(user_id, f"✅ Ваша заявка #{rid} выполнена!\n\n"
-                          "Пожалуйста, оставьте отзыв - напишите его текст сообщением:",
-                 reply=cancel_kb())
+            if get_state(user_id)[0] is None:
+                set_state(user_id, "review_text", {"request_id": rid})
+                send(user_id, f"✅ Ваша заявка #{rid} выполнена!\n\n"
+                              "Пожалуйста, оставьте отзыв - напишите его текст сообщением:",
+                     reply=cancel_kb())
+            else:
+                send(user_id, f"✅ Ваша заявка #{rid} выполнена!\n\nОставьте отзыв:",
+                     inline=[[{"text": "✍️ Оставить отзыв",
+                               "callback_data": f"write:{rid}"}]])
         else:
             db.execute("UPDATE requests SET status='rejected' WHERE id=?", (rid,))
             db.commit()
@@ -392,11 +514,10 @@ def on_callback(c):
         return
 
     if d.startswith("del:") and admin:
-        target = int(d[4:])
-        row = db.execute("SELECT channel_msg_id FROM reviews WHERE user_id=?", (target,)).fetchone()
+        row = db.execute("SELECT channel_msg_id FROM reviews WHERE id=?", (int(d[4:]),)).fetchone()
         if row and row[0]:
             api("deleteMessage", chat_id=REVIEWS_CHANNEL, message_id=row[0])
-        db.execute("DELETE FROM reviews WHERE user_id=?", (target,))
+        db.execute("DELETE FROM reviews WHERE id=?", (int(d[4:]),))
         db.commit()
         return api("editMessageText", chat_id=cid, message_id=mid, text="🗑 Отзыв удалён.")
 
